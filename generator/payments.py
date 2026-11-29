@@ -20,15 +20,18 @@ def make_payment_events(rng, txn_id, started_at, payer_vpa, payee_vpa, amount, s
         "payer_vpa": payer_vpa,
         "payee_vpa": payee_vpa,
         "amount": round(amount, 2),
+        "failure_reason": None
     }
-
+    
     finished_at = started_at + timedelta(milliseconds=rng.randint(1000, 5000))
     final_status = "SUCCESS" if rng.random() < success_rate else "FAILED"
+    failure_reason  = rng.choice(["INSUFFICIENT_FUNDS", "BANK_TIMEOUT", "WRONG_PIN"]) if final_status == "FAILED" else None
 
     final = {
         **initiated,
         "event_id": new_event_id(rng),
         "status": final_status,
         "event_ts": finished_at.isoformat(timespec="milliseconds"),
+        "failure_reason": failure_reason
     }
     return [initiated, final]
