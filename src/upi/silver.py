@@ -1,0 +1,41 @@
+from pyspark.sql import Column, DataFrame
+from pyspark.sql import functions as F
+
+ALLOWED_STATUSES = ["INITIATED", "SUCCESS", "FAILED"]
+REQUIRED = ["event_id", "txn_id", "status", "event_ts", "txn_type", "payer_customer_id",
+            "payer_vpa", "payee_vpa", "amount", "device_id", "city", "schema_version"]
+VPA_PATTERN = r"^[a-z0-9._-]+@[a-z0-9]+$"
+MAX_AMOUNT = 100000
+
+
+def reject_reason() -> Column:
+    """The first data contract rule a row breaks, or null if it breaks none."""
+    amount = F.col("amount").cast("double")
+    status, txn_type = F.col("status"), F.col("txn_type")
+    merchant, payee_customer = F.col("merchant_id"), F.col("payee_customer_id")
+
+    any_required_missing = F.lit(False)
+    for name in REQUIRED:
+        any_required_missing = any_required_missing | F.col(name).isNull()
+
+    payee_ok = (
+        ((txn_type == "P2M") & merchant.isNotNull() & payee_customer.isNull())
+        | ((txn_type == "P2P") & payee_customer.isNotNull() & merchant.isNull())
+    )
+
+    return (
+        F.when(any_required_missing, "MISSING_REQUIRED_FIELD")
+        .when(amount.isNull() | (amount <= 0) | (amount > MAX_AMOUNT), "INVALID_AMOUNT")
+        .when(~status.isin(ALLOWED_STATUSES), "INVALID_STATUS")
+        .when(~F.col("payer_vpa").rlike(VPA_PATTERN) | ~F.col("payee_vpa").rlike(VPA_PATTERN), "INVALID_VPA")
+        .when(~payee_ok, "PAYEE_MISMATCH")
+        .when((status == "FAILED") & F.col("failure_reason").isNull(), "MISSING_FAILURE_REASON")
+    )
+
+
+def split_valid_and_rejected(bronze: DataFrame):
+    """Check every row against the contract. Returns (valid rows, rejected rows with a reason)."""
+    checked = bronze.withColumn("reject_reason", reject_reason())
+    valid = checked.filter(F.col("reject_reason").isNull()).drop("reject_reason")
+    rejected = checked.filter(F.col("reject_reason").isNotNull()).withColumn("rejected_at", F.current_timestamp())
+    return valid, rejected
