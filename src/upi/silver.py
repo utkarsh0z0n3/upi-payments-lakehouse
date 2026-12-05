@@ -39,3 +39,14 @@ def split_valid_and_rejected(bronze: DataFrame):
     valid = checked.filter(F.col("reject_reason").isNull()).drop("reject_reason")
     rejected = checked.filter(F.col("reject_reason").isNotNull()).withColumn("rejected_at", F.current_timestamp())
     return valid, rejected
+
+def keep_first_copy(valid: DataFrame) -> DataFrame:
+    """Remove duplicate updates: for each event_id keep only the copy that arrived first."""
+    from pyspark.sql import Window
+
+    first_arrival = Window.partitionBy("event_id").orderBy("_ingested_at", "_source_file")
+    return (
+        valid.withColumn("_copy_no", F.row_number().over(first_arrival))
+        .filter(F.col("_copy_no") == 1)
+        .drop("_copy_no")
+    )
