@@ -50,3 +50,31 @@ def keep_first_copy(valid: DataFrame) -> DataFrame:
         .filter(F.col("_copy_no") == 1)
         .drop("_copy_no")
     )
+
+def one_row_per_payment(updates: DataFrame) -> DataFrame:
+    """Collapse deduplicated updates into one row per payment, holding its final status.
+
+    Data contract rule 3: a final status (SUCCESS / FAILED) always beats INITIATED, whatever
+    the timestamps say; otherwise the update with the latest event_ts wins.
+    """
+    from pyspark.sql import Window
+
+    typed = (
+        updates.withColumn("event_ts", F.to_timestamp("event_ts"))
+        .withColumn("amount", F.col("amount").cast("decimal(12,2)"))
+        .withColumn("is_final", F.col("status").isin("SUCCESS", "FAILED"))
+    )
+
+    per_payment = Window.partitionBy("txn_id")
+    winner_first = per_payment.orderBy(F.col("is_final").desc(), F.col("event_ts").desc())
+
+    return (
+        typed.withColumn("initiated_at", F.min("event_ts").over(per_payment))
+        .withColumn("_rank", F.row_number().over(winner_first))
+        .filter(F.col("_rank") == 1)
+        .select(
+            "txn_id", "status", "txn_type", "amount", "payer_customer_id", "payer_vpa", "payee_vpa",
+            "merchant_id", "payee_customer_id", "failure_reason", "device_id", "city",
+            "initiated_at", F.col("event_ts").alias("status_at"),
+        )
+    )
