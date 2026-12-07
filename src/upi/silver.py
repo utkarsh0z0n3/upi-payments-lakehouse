@@ -40,6 +40,7 @@ def split_valid_and_rejected(bronze: DataFrame):
     rejected = checked.filter(F.col("reject_reason").isNotNull()).withColumn("rejected_at", F.current_timestamp())
     return valid, rejected
 
+
 def keep_first_copy(valid: DataFrame) -> DataFrame:
     """Remove duplicate updates: for each event_id keep only the copy that arrived first."""
     from pyspark.sql import Window
@@ -50,6 +51,7 @@ def keep_first_copy(valid: DataFrame) -> DataFrame:
         .filter(F.col("_copy_no") == 1)
         .drop("_copy_no")
     )
+
 
 def one_row_per_payment(updates: DataFrame) -> DataFrame:
     """Collapse deduplicated updates into one row per payment, holding its final status.
@@ -78,3 +80,61 @@ def one_row_per_payment(updates: DataFrame) -> DataFrame:
             "initiated_at", F.col("event_ts").alias("status_at"),
         )
     )
+
+
+# ---------------------------------------------------------------------------
+# Incremental silver: process only new bronze rows and MERGE them in.
+# ---------------------------------------------------------------------------
+
+CATALOG = "workspace"   
+PAYMENT_COLUMNS = [
+    "txn_id", "status", "txn_type", "amount", "payer_customer_id", "payer_vpa", "payee_vpa",
+    "merchant_id", "payee_customer_id", "failure_reason", "device_id", "city", "initiated_at", "status_at",
+]
+
+# The new row wins if it is final and the stored one is not, or if both are equally
+# final and the new one happened later. Same rule as one_row_per_payment's sort order.
+NEW_ROW_WINS = """
+     (s.status IN ('SUCCESS', 'FAILED') AND t.status = 'INITIATED')
+  OR ((s.status IN ('SUCCESS', 'FAILED')) = (t.status IN ('SUCCESS', 'FAILED'))
+      AND s.status_at > t.status_at)
+"""
+
+
+def process_batch(batch: DataFrame, batch_id: int) -> None:
+    """Called by Spark once per micro-batch of new bronze rows."""
+    spark = batch.sparkSession
+    valid, rejected = split_valid_and_rejected(batch)
+
+    # 1. Quarantine: insert rejected rows we haven't seen before.
+    rejected.createOrReplaceTempView("new_rejected")
+    spark.sql(f"""
+        MERGE INTO {CATALOG}.silver.payments_quarantine AS t
+        USING new_rejected AS s
+        ON t.event_id = s.event_id
+        WHEN NOT MATCHED THEN INSERT *
+    """)
+
+    # 2. Updates: drop duplicates inside this batch, then insert only event_ids not stored yet.
+    keep_first_copy(valid).createOrReplaceTempView("batch_updates")
+    spark.sql(f"""
+        MERGE INTO {CATALOG}.silver.payment_updates AS t
+        USING batch_updates AS s
+        ON t.event_id = s.event_id
+        WHEN NOT MATCHED THEN INSERT *
+    """)
+
+    # 3. Payments: one winning row per txn_id in this batch (MERGE needs at most one
+    #    source row per target row), then apply the contract rule against what's stored.
+    one_row_per_payment(spark.table("batch_updates")).createOrReplaceTempView("batch_payments")
+    update_all = ", ".join(f"t.{c} = s.{c}" for c in PAYMENT_COLUMNS if c != "initiated_at")
+    spark.sql(f"""
+        MERGE INTO {CATALOG}.silver.payments AS t
+        USING batch_payments AS s
+        ON t.txn_id = s.txn_id
+        WHEN MATCHED AND ({NEW_ROW_WINS}) THEN
+          UPDATE SET {update_all}, t.initiated_at = LEAST(t.initiated_at, s.initiated_at)
+        WHEN MATCHED AND s.initiated_at < t.initiated_at THEN
+          UPDATE SET t.initiated_at = s.initiated_at
+        WHEN NOT MATCHED THEN INSERT *
+    """)
